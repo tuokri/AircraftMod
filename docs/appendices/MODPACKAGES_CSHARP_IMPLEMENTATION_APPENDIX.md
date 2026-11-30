@@ -189,6 +189,117 @@ make_commandlet_enter:
     ; jmp to profile-specific continuation.
 ```
 
+### Managed C# instruction emitter
+
+A managed instruction emitter is ordinary C# code that serializes a restricted
+set of x86-64 instructions into a `byte[]`. It is not .NET JIT, it does not
+compile unmanaged code, and it does not execute code in the wrapper. The
+resulting bytes are written only to the suspended editor process.
+
+The emitter should expose semantic operations rather than accept arbitrary
+assembly text:
+
+```csharp
+var code = new X64Emitter();
+
+code.MovRaxImmediate64(savedArrayAddress);
+code.LoadFromRbp(Register.Rcx, 0x30);
+code.StoreAtRax(Register.Rcx, displacement: 0x00);
+code.Replay(manifest.FirstReplayBytes);
+code.JumpAbsolute(firstContinuationAddress);
+
+byte[] trampoline = code.ToArray();
+```
+
+Each method should emit one auditable encoding. For example:
+
+```csharp
+public X64Emitter MovRaxImmediate64(ulong value)
+{
+    Emit(0x48, 0xB8);
+    EmitUInt64LittleEndian(value);
+    return this;
+}
+
+public X64Emitter LoadRcxFromRbp(sbyte displacement)
+{
+    Emit(0x48, 0x8B, 0x4D, unchecked((byte)displacement));
+    return this;
+}
+```
+
+The required initial instruction surface can remain deliberately small:
+
+- `mov r64, imm64`;
+- a few `mov r64, [rbp+disp8]` and `[rbp+disp8], r64` forms;
+- a few `mov r64, [rax+disp8]` and `[rax+disp8], r64` forms;
+- replaying immutable original instruction bytes from the selected manifest;
+- `jmp rax`;
+- `jmp rel32` for the original patch site to the remote trampoline.
+
+Unsupported registers, displacement widths, or encodings should cause an
+exception rather than silently expanding into a second general-purpose
+assembler. The production injector is allowed to require exactly the
+instruction forms demonstrated by its versioned profiles.
+
+### Runtime versus build-time emitter roles
+
+The recommended pipeline has both a build-time validation role and a runtime
+encoding role:
+
+```text
+versioned profile (.asm + manifest + guard/replay bytes)
+                    |
+                    v
+          build-time validation tool
+          - parse restricted syntax
+          - encode a template
+          - verify guard/replay lengths
+          - compare independent expected encoding
+                    |
+                    v
+  source/profile review; no binary blob needs to be stored
+
+runtime wrapper
+  editor SHA-256
+      -> select profile
+      -> read live module base and allocate payload
+      -> relocate 64-bit placeholders
+      -> managed C# emitter
+      -> validate length/guards
+      -> WriteProcessMemory
+```
+
+The **runtime emitter** is responsible for live data:
+
+- the module-specific continuation address;
+- the remotely allocated saved-array address;
+- the remotely allocated injected-array address;
+- final `rel32` displacement to the remote trampoline;
+- `FString` and package-name payload addresses.
+
+The **build-time tool** is responsible for correctness checks:
+
+- validating the profile's restricted assembly description;
+- proving all replayed original instructions have the declared lengths;
+- generating or checking the expected template encoding;
+- ensuring every placeholder is relocatable and typed;
+- optionally generating a reviewable C# profile initializer.
+
+This avoids committing `.bin` blobs while also avoiding an external assembler
+dependency during normal builds. A runtime `.asm` parser is not required: the
+profile manifest can identify a supported template, and the C# emitter can
+implement that template directly. If readable `.asm` is retained, the build
+tool should verify that it maps to the same template rather than letting the
+wrapper interpret arbitrary assembly at runtime.
+
+### Recommended first implementation
+
+Use a managed runtime emitter and a small build-time validator. Do not start
+with AsmJit, Keystone, NASM, or a generic assembly parser. They become useful
+only if future profiles require substantially more instruction diversity than
+the restricted emitter can safely express.
+
 Three delivery models are reasonable:
 
 1. **Source-of-truth assembly assembled at build time.** The assembly tool
