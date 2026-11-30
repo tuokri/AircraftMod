@@ -640,6 +640,10 @@ Implementation requirements:
 
 The concrete C# shape for steps 1-3, including source-code examples, is in the
 [implementation appendix](appendices/MODPACKAGES_CSHARP_IMPLEMENTATION_APPENDIX.md).
+The appendix also defines the future versioned-patch-package model: exact
+VNEditor hash, immutable per-version offsets and byte guards, reviewable
+versioned assembly sources, preassembled/generated blob data, and runtime
+template relocation.
 
 ## Open questions
 

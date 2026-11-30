@@ -128,6 +128,139 @@ The call-site bytes are useful forensic evidence but the live injection path
 does not modify the call. The two hook signatures are mandatory. A matching
 hash and a mismatching process byte range is still a hard failure.
 
+## Future improvement: versioned patch packages
+
+The first implementation may keep one verified profile inline, but long-term
+support should treat every VNEditor build as a separately versioned target.
+Hash is the identity: editor version text, compile timestamp, Steam build ID,
+or Changelist number may aid diagnostics but must not select a patch on their
+own.
+
+A future patch package should have one manifest and all binary-specific
+material for exactly one editor hash:
+
+```text
+patches/
+  vneditor/
+    53c7bcab5765f780/
+      manifest.json
+      commandlet-hooks.asm
+      commandlet-hooks.bin
+      symbols.txt
+      tests/
+```
+
+`manifest.json` should contain:
+
+- exact SHA-256 and PE length;
+- architecture and pointer width;
+- every `GConfig`/commandlet/editor-init/stale-check RVA used by the strategy;
+- expected byte guards;
+- instruction replay lengths and continuation RVAs;
+- the IDs and offsets of the trampoline templates;
+- required UE3 layout assumptions, such as `TArray` and `FString` strides;
+- supported build modes (`-full`, incremental, release, stripped source);
+- feature status and the research/acceptance-test record.
+
+Do not copy offsets into C# branches such as `if (version == 7258)`. The
+loader should hash the executable, select the matching profile by exact hash,
+load that profile's immutable inline data/file, and fail closed if no profile
+matches.
+
+### Assembly source, assembled bytes, and runtime selection
+
+All hook code for a profile should be stored as reviewable assembly and/or a
+reviewed machine-code blob. A suitable assembly source could look like:
+
+```asm
+; commandlet-hooks.asm -- placeholders are resolved by the patch builder
+make_commandlet_enter:
+    mov rax, imm64 saved_array
+    mov rcx, [rbp+0x30]
+    mov [rax], rcx
+    mov rcx, [rbp+0x38]
+    mov [rax+0x08], rcx
+    mov rax, imm64 injected_array
+    mov rcx, [rax]
+    mov [rbp+0x30], rcx
+    mov rcx, [rax+0x08]
+    mov [rbp+0x38], rcx
+    ; Profile supplies the exact original replay bytes here.
+    ; jmp to profile-specific continuation.
+```
+
+Three delivery models are reasonable:
+
+1. **Source-of-truth assembly assembled at build time.** The assembly tool
+   resolves placeholders, emits fixed byte blobs, and the wrapper embeds or
+   loads those blobs. This is the preferred production form because runtime
+   does not depend on an assembler.
+2. **Versioned inline C# byte tables generated from assembly.** Generated files
+   preserve reviewability while requiring no external profile files at runtime.
+   Include the template hash and source revision so generated output can be
+   reproduced.
+3. **Versioned assembly compiled/JIT-assembled at runtime.** This is useful
+   for research tools but creates an assembler dependency, startup cost, and a
+   larger trust boundary. If used, pass the selected manifest to the assembler,
+   verify the produced template bytes, and never interpret arbitrary `.asm`
+   files supplied alongside an editor.
+
+UE3 hook continuations and stored descriptor addresses are process-specific.
+They should not be represented as permanently fixed machine-code addresses.
+Use relocatable placeholders for `moduleBase + continuationRva`, saved-array
+storage, and injected-array storage, then patch those 64-bit fields while
+building the final remote trampoline bytes.
+
+There is no need to JIT unmanaged `.asm` merely to create these short stubs.
+The existing code generator can emit `mov reg, imm64`/`jmp rax` templates from
+a manifest. Runtime assembly is optional convenience, whereas exact versioned
+guard bytes and a reproducible assembler output are the important invariants.
+
+### Required selection and trust rules
+
+1. Hash selection happens before patch installation.
+2. A profile is immutable once published; a changed editor gets a new directory
+   and manifest rather than mutating old offsets.
+3. Profile payloads are checked with a manifest digest or signed/reviewed
+   build artifact.
+4. The selected profile revalidates every expected byte range in the suspended
+   process.
+5. Unknown hashes exit with a clear "unsupported VNEditor hash" error and no
+   fallback to the nearest version.
+6. Runtime-generated trampolines are constrained by a profile-defined template
+   ID and size; arbitrary machine code is never accepted from user input.
+7. The profile records which features are supported. For example, a profile
+   with only `makeCommandlet` hooks must reject incremental use while requiring
+   `-full`.
+8. Adding support for a new editor build requires a fresh reverse-engineering
+   pass, byte guards, and the full process integration test.
+
+### Separation of concerns
+
+```text
+Versioned profile data:
+  - VNEditor hash/length
+  - RVA values
+  - original byte signatures
+  - replay lengths
+  - supported command mode
+  - trampoline template/assembly revision
+
+Runtime injector logic:
+  - process creation and suspension
+  - image-base lookup
+  - allocation and protection changes
+  - payload construction for requested package names
+  - placeholder relocation
+  - rollback and process cleanup
+  - output pipe lifecycle
+```
+
+This keeps future UDK/VNEditor differences as data and prevents version
+specific offsets from being compiled directly into generic process-management
+code. It also makes review easier: a profile update shows only the changed
+binary facts and reviewed template bytes, while the injector remains stable.
+
 ## P/Invoke and process inspection
 
 The example declarations use:
