@@ -1,0 +1,428 @@
+# C# implementation appendix for process-time ModPackages injection
+
+This appendix is a reference for implementing the verified process-time
+`TArray<FString>` substitution in `VNEditorConsoleWrapper`. It complements
+[the reverse-engineering record](../MODPACKAGES_INJECTION_RESEARCH.md) and is
+not a second patch design.
+
+The production target is **process-memory patching**, not modification of the
+VNEditor PE on disk. The executable remains hash-identical and Steam-repairable.
+
+## Reference source files
+
+- [`NativeMethodsExample.cs`](../examples/ModPackageInjection/NativeMethodsExample.cs)
+  contains the Win32/NT P/Invoke declarations.
+- [`RemoteModPackageInjectorExample.cs`](../examples/ModPackageInjection/RemoteModPackageInjectorExample.cs)
+  contains the manifest, file guards, payload layout, x64 trampolines, and
+  transaction/rollback logic.
+
+The files are intentionally outside the production `.csproj`. They target the
+same .NET 10/ C# 14 assumptions as the wrapper and should be copied into a
+Windows-only internal component after design review. Treat them as a precise
+reference implementation, not a claim that the incremental-build work is
+complete.
+
+## Integration point in the existing wrapper
+
+`DualModeLauncher.RunAsync` already has the required synchronization point:
+
+```csharp
+var started = StartSuspended(applicationPath, workingDirectory, arguments);
+using var nativeProcess = started.Process;
+using var nativeThread = started.Thread;
+```
+
+The injector must run after `StartSuspended` and before this line:
+
+```csharp
+uint previousSuspendCount =
+    NativeMethods.ResumeThread(nativeThread.DangerousGetHandle());
+```
+
+A production sequence should be:
+
+```csharp
+var started = StartSuspended(applicationPath, workingDirectory, arguments);
+using var nativeProcess = started.Process;
+using var nativeThread = started.Thread;
+
+try
+{
+    if (modPackages.Count != 0)
+    {
+        ModPackageHookManifest manifest =
+            ModPackageHookManifests.FindForEditor(applicationPath);
+        RemoteModPackageInjector.Install(
+            nativeProcess,
+            applicationPath,
+            modPackages,
+            manifest);
+    }
+
+    // Existing named-pipe/event creation, task startup, and ResumeThread.
+}
+catch
+{
+    // Existing StopProcessAsync cleanup terminates a never-resumed child.
+    throw;
+}
+```
+
+Create the pipe and event before `ResumeThread`, exactly as the wrapper does
+today. The injector does not alter that protocol.
+
+The preferred command-line contract is:
+
+```text
+VNEditorConsoleWrapper.exe
+  --editor-path <path>
+  --working-directory <path>
+  --mod-package AircraftMod
+  [--mod-package OtherPackage ...]
+  --arguments-json ["make","-useunpublished","-full","-FORCELOGFLUSH","-log"]
+```
+
+Until the stale-check/editor-init hooks are added, the wrapper must require
+`-full` whenever `--mod-package` is used. Failing to supply `-full` should be
+an argument error, not a silent fallback to config-driven selection.
+
+## Manifest
+
+Keep every binary-specific fact in one immutable record rather than scattering
+literal addresses through the injector. A JSON form could be:
+
+```json
+{
+  "schemaVersion": 1,
+  "editor": {
+    "sha256": "53C7BCAB5765F780443E7503AAFD7E34FA53429FD19B76B066B3397A7CE40D5C",
+    "length": 57972224,
+    "architecture": "x86-64",
+    "preferredImageBase": "0x140000000"
+  },
+  "makeCommandlet": {
+    "callRva": "0x10395cd",
+    "callBytes": "E8FE8FFDFE4C8965804C896588418BF4",
+    "firstHookRva": "0x10395d2",
+    "firstHookBytes": "4C8965804C896588418BF4488B056CA7",
+    "firstReplayLength": 11,
+    "firstContinuationRva": "0x10395dd",
+    "secondHookRva": "0x10398e2",
+    "secondHookBytes": "498BC44889859000000048635D18899D",
+    "secondReplayLength": 10,
+    "secondContinuationRva": "0x10398ec"
+  }
+}
+```
+
+Validation order:
+
+1. Read the file length and SHA-256 before launching VNEditor, if possible.
+2. Fail with the exact editor path if no manifest exists for the hash.
+3. Start VNEditor suspended.
+4. Resolve the live module base from the x64 PEB.
+5. Read all expected byte ranges from the child and compare them exactly.
+6. Only then allocate or write hook state.
+
+The call-site bytes are useful forensic evidence but the live injection path
+does not modify the call. The two hook signatures are mandatory. A matching
+hash and a mismatching process byte range is still a hard failure.
+
+## P/Invoke and process inspection
+
+The example declarations use:
+
+| API | Purpose |
+|---|---|
+| `NtQueryInformationProcess(..., ProcessBasicInformation)` | Obtain the PEB address while the child is suspended |
+| `ReadProcessMemory` | Read the image base, hook guards, or recovery bytes |
+| `WriteProcessMemory` | Write payload, trampolines, and five-byte jumps |
+| `VirtualAllocEx` | Allocate rel32-reachable RW payload and code pages |
+| `VirtualProtectEx` | Make trampoline code RX and temporarily make hook bytes writable |
+| `FlushInstructionCache` | Publish trampoline and hook writes to the child CPU |
+| `VirtualFreeEx` | Optional best-effort cleanup if the child has not already exited |
+
+For an x64 UE3 process, `PEB.ImageBaseAddress` is at `PEB+0x10` and is eight
+bytes. Do not use the executable's preferred base as the runtime base because
+ASLR can relocate the module. RVAs are calculated as:
+
+```text
+live address = PEB.ImageBaseAddress + manifest RVA
+```
+
+The process must be `CREATE_SUSPENDED`. Reading the PEB from a fully running
+process is possible, but patching module code concurrently would introduce a
+race with startup and is not an acceptable implementation.
+
+## Remote memory layout
+
+For `N` requested packages, use this UE3-compatible layout:
+
+```text
+payloadBase
++0x00  TArray<FString>.Data    = payloadBase + 0x10
++0x08  TArray<FString>.ArrayNum = N
++0x0c  TArray<FString>.ArrayMax = N
+
++0x10  FString[0]
+       +0x00 pointer to UTF-16LE "Package0\0"
+       +0x08 ArrayNum, including terminating NUL
+       +0x0c ArrayMax, including terminating NUL
+
++0x20  FString[1]
+       ...
+
+<16-byte-aligned string data>
+<16-byte aligned 2-QWORD saved original TArray descriptor>
+```
+
+Rules:
+
+1. Encode every string as little-endian UTF-16 with one terminating NUL.
+2. Set `FString.ArrayNum` and `ArrayMax` to the number of 16-bit code units,
+   including that NUL.
+3. Reject empty names and names containing an embedded NUL.
+4. Keep descriptors contiguous because the commandlet indexes them as
+   `Data + index * 0x10`.
+5. Do not allocate the injected `FString` buffers through Unreal's allocator.
+6. Do not allow Unreal to own or destroy the injected descriptors.
+7. Restore the original `TArray` descriptor in the second trampoline before
+   Unreal's local cleanup path can observe the injected one.
+
+The example constructor first computes payload offsets, allocates the remote
+block, and then writes absolute pointers. Merely serializing relative offsets
+would produce an invalid `FString` array.
+
+## x64 trampoline details
+
+### First hook at RVA `0x10395d2`
+
+Original instructions:
+
+```asm
+4c 89 65 80       mov [rbp-0x80], r12
+4c 89 65 88       mov [rbp-0x78], r12
+41 8b f4          mov esi, r12d
+```
+
+The 5-byte relative jump overwrites only the first instruction plus one byte
+of the second. The trampoline therefore executes all three original
+instructions (11 bytes) before the absolute continuation jump.
+
+Before replaying them, it:
+
+```asm
+; Save Unreal's output TArray<FString>.
+mov rax, imm64 savedDescriptor
+mov rcx, [rbp+0x30]
+mov [rax], rcx
+mov rcx, [rbp+0x38]
+mov [rax+8], rcx
+
+; Install wrapper-owned descriptor.
+mov rax, imm64 injectedDescriptor
+mov rcx, [rax]
+mov [rbp+0x30], rcx
+mov rcx, [rax+8]
+mov [rbp+0x38], rcx
+```
+
+Then:
+
+```asm
+mov [rbp-0x80], r12
+mov [rbp-0x78], r12
+mov esi, r12d
+mov rax, imm64 firstContinuation
+jmp rax
+```
+
+`firstContinuation` is `moduleBase + 0x10395dd`.
+
+### Second hook at RVA `0x10398e2`
+
+Original instructions:
+
+```asm
+49 8b c4                mov rax, r12
+48 89 85 90 00 00 00    mov [rbp+0x90], rax
+```
+
+The trampoline first restores the saved 16-byte descriptor:
+
+```asm
+mov rax, imm64 savedDescriptor
+mov rcx, [rax]
+mov [rbp+0x30], rcx
+mov rcx, [rax+8]
+mov [rbp+0x38], rcx
+```
+
+It then replays all 10 original bytes and jumps to
+`moduleBase + 0x10398ec`.
+
+Do not shorten the replay to the five overwritten bytes. The jump also
+straddles instruction boundaries; replaying only the overwrite region would
+lose or corrupt the second instruction at both sites.
+
+## Allocation and memory protection
+
+Allocate in this order:
+
+1. remote RW payload;
+2. remote RW trampoline page;
+3. write both;
+4. change trampoline page to `PAGE_EXECUTE_READ`;
+5. temporarily change each five-byte hook range to
+   `PAGE_EXECUTE_READWRITE`;
+6. write and flush each `E9 rel32` jump;
+7. restore each hook page's original protection.
+
+The trampoline can remain in one allocation even though both hooks jump into
+it. The two code addresses do not need 16-byte alignment; instruction starts
+must only be exactly the addresses encoded in each jump.
+
+Preferred payload/trampoline allocations are within 512 MiB of the image base,
+using 64-KiB-aligned candidates. Before installation, calculate every rel32
+displacement and require:
+
+```csharp
+displacement is >= Int32.MinValue and <= Int32.MaxValue
+```
+
+Do not use a fixed absolute payload address.
+
+## Transaction and rollback rules
+
+Before resume, failure of any step should be fatal:
+
+- editor hash/length mismatch;
+- unavailable manifest;
+- PEB/image-base read failure;
+- either byte guard mismatch;
+- remote allocation failure;
+- payload/trampoline write failure;
+- rel32 distance failure;
+- first/second hook protection failure;
+- cache-flush failure.
+
+Because the process is suspended, it is safe to terminate rather than leave a
+partially patched child. Best-effort rollback should:
+
+1. restore the second hook's original five bytes if it was patched;
+2. restore the first hook's original five bytes if it was patched;
+3. restore page protections;
+4. terminate the suspended child through existing wrapper cleanup;
+5. free remote pages if the process remains alive long enough for the call.
+
+Process exit releases remote allocations automatically. Do not attempt to free
+payload pages while the editor is still running unless execution of the
+second trampoline has been proven complete.
+
+After resume, a zero editor exit is not enough to prove restoration. The
+production wrapper should read the result log or retain its phase markers.
+At minimum, a successful integration test must observe the requested mod
+heading and package-save line.
+
+## Wrapper lifecycle and error reporting
+
+Reuse, rather than duplicate, the following existing features:
+
+- PID-specific `*cout` pipe;
+- `dualmode_die_event{pid}` event;
+- asynchronous pipe reading;
+- `Process.WaitForExitAsync`;
+- output forwarding and color record decoding;
+- child-tree termination after setup failure;
+- propagation of VNEditor's nonzero exit code.
+
+The temporary R1 harness timed out in its independent wait API after the
+editor had already logged a clean exit. Do not copy that wait code. The C#
+wrapper's current process object/pipeline is the authoritative lifecycle.
+
+## `build.ps1` plumbing
+
+The PowerShell entry point should:
+
+1. parse `--mod-package` as a repeatable argument;
+2. stop passing the package list through an INI preflight;
+3. append one `--mod-package <name>` pair per package to wrapper arguments;
+4. ensure the editor arguments contain `make`, `-full`, `-useunpublished`,
+   `-FORCELOGFLUSH`, and optionally `-log`;
+5. treat `--release`/`-stripsource` independently.
+
+A future multi-mod build should preserve the requested order. The injected
+UE3 array is an ordered `TArray`; it should not be converted to a set.
+
+## Required tests
+
+### Native component tests
+
+1. Encode one ASCII name and assert the exact `TArray`/`FString` bytes,
+   including terminating NUL and all 16-bit counts.
+2. Encode multiple names and assert descriptor/string offsets.
+3. Generate each trampoline and compare it with an independently written
+   expected instruction sequence.
+4. Verify a rel32 distance exactly inside and outside the 32-bit range.
+5. Reject null, empty, and embedded-NUL package names.
+6. Refuse a wrong file hash, length, or hook guard without touching process
+   memory.
+
+### Process integration test
+
+Run against the hash-pinned editor with:
+
+```text
+make -useunpublished -full -FORCELOGFLUSH -log
+```
+
+and injected package `AircraftMod`.
+
+Expected:
+
+1. `Launch.log` contains the normal engine/editor packages.
+2. It contains one `AircraftMod - Release` heading.
+3. It contains a save of `AircraftMod.u`.
+4. It does not contain a `VNBR - Release` heading when only
+   `AircraftMod` was injected.
+5. The editor process and wrapper both exit.
+6. VNEditor SHA-256 is unchanged.
+7. The user `ROEditor.ini` hash is unchanged.
+8. No alternate data stream or temporary INI exists.
+
+### Independent configuration test
+
+Run with an isolated `ROEditor.ini` that has no `[ModPackages]` package entry
+and with both `-full -nomodautoload`. This separates commandlet injection from
+UEditorEngine autoloading. The target should still compile if
+`ModPackagesInPath` and `ModOutputDir` remain available from the effective
+editor configuration.
+
+### Incremental-build test
+
+Do not remove `-full` until equivalent hooks or an in-memory `SetArray`
+strategy cover:
+
+- `AreScriptPackagesOutOfDate` / shipping `FUN_14102c2d0`;
+- `UEditorEngine::Init` / shipping `FUN_1410f9e30`;
+- normal package autoload and dependency ordering.
+
+Touch one source file, run ordinary `make`, and prove that exactly the intended
+mod is selected for recompilation.
+
+## Persistent PE patching
+
+The same trampoline idea can be placed in a copied executable, but this
+appendix does not recommend it. A persistent patch would need:
+
+- a writable/executable new section or cave;
+- an import-free x64 trampoline;
+- package-name data encoded per target set;
+- relocations and checksum updates where applicable;
+- publication of a patched copy;
+- signature loss and antivirus false-positive handling;
+- a new patch for every VNEditor hash.
+
+Process-time injection is smaller, reversible, and already fits the suspended
+process architecture of the wrapper. Persistent PE patching should be
+revisited only if an external consumer cannot permit process-memory writes.

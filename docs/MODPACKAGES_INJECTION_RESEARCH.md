@@ -26,6 +26,12 @@ for incremental builds.
 This is research, not a production patch recipe. No patched executable is
 checked into the repository.
 
+Implementation-oriented readers should continue with the
+[C# implementation appendix](appendices/MODPACKAGES_CSHARP_IMPLEMENTATION_APPENDIX.md).
+It specifies the manifest, wrapper integration point, UE3 payload ABI, native
+calls, instruction replay, rollback order, and acceptance tests. The appendix
+links to self-contained C# reference files for the P/Invokes and injector.
+
 ## Experiment ledger
 
 | ID | Attempt | Result | Why |
@@ -631,6 +637,9 @@ Implementation requirements:
 8. **Reconsider a PE patch only after the runtime proof.** If the runtime
    prototype works, on-disk patching offers little benefit and adds
    signature, Steam repair, and distribution problems.
+
+The concrete C# shape for steps 1-3, including source-code examples, is in the
+[implementation appendix](appendices/MODPACKAGES_CSHARP_IMPLEMENTATION_APPENDIX.md).
 
 ## Open questions
 
