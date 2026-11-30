@@ -15,10 +15,13 @@ There are two practical directions:
    This avoids both user-config edits and temporary INI files. The exact hook
    points below are for the VNEditor hash recorded in this document.
 
-The second direction is the recommended prototype. It should run in the
-existing console wrapper, start VNEditor suspended, inject the requested
-package names as process data, install the patch, and restore the original
-array before Unreal-owned cleanup.
+The second direction is the recommended prototype. A two-hook `-full` proof of
+concept has now been dynamically verified against the shipping executable. It
+started VNEditor suspended, substituted an injected `AircraftMod` string, and
+restored the original array after Unreal copied the package list. The normal
+compiler then saved `AircraftMod.u`. The next step is to move the proof into
+the supported C# wrapper and add the stale-check/editor-init coverage required
+for incremental builds.
 
 This is research, not a production patch recipe. No patched executable is
 checked into the repository.
@@ -35,7 +38,8 @@ checked into the repository.
 | G2 | Trace the shipping VNEditor functions and xrefs | Mapped the same operations into shipping code and identified `RVA 0x10395cd/0x10395d2/0x10398e2` in `UMakeCommandlet` | The shipping byte sequence matched the symbol-rich control/data flow |
 | X1 | Launch VNEditor through the x64dbg MCP loader with command-line arguments | The PEB showed that the MCP loader dropped the requested argv | Tool launch behavior, not VNEditor behavior |
 | X2 | At the `appInit` entry breakpoint, replace `RCX` with an injected UTF-16 command line containing `make -useunpublished -full -FORCELOGFLUSH -log` | VNEditor logged the injected command line exactly, including `-log` | Startup copies the command-line pointer argument passed in `RCX` before commandlet dispatch |
-| X3 | Attempt to stop after the config-array read in UMake under x64dbg | Not completed end-to-end in the bounded debugger run | The debugger-instrumented process stalled before the commandlet log point. This does not disprove the static patch site, but it means the process-time array replacement is not yet dynamically verified |
+| X3 | Attempt to stop after the config-array read in UMake under x64dbg | Not completed end-to-end in the bounded debugger run | The debugger-instrumented process stalled before the commandlet log point, so x64dbg was not suitable for array-replacement validation |
+| R1 | Start VNEditor suspended from a native process harness, validate both 16-byte signatures, install two rel32 trampolines, inject `AircraftMod`, and run `-full -log` | Worked. The log compiled and saved only `AircraftMod`, not `VNBR`; 4041 lines/404 statements compiled with 0 errors and 4 warnings, then VNEditor exited cleanly | The first hook replaced `[RBP+0x30]` for the exact copy loop, and the second restored Unreal's original array before cleanup |
 
 The `-log` switch was added to every VNEditor research run after the explicit
 request for it. The final command-line test above is useful independent
@@ -183,6 +187,93 @@ The next validation should therefore run the hook from the C# wrapper's
 suspended process path, without a GUI debugger attached. A remote trampoline
 or Windows debug-event shim can supply equivalent observation without the
 observed debugger startup behavior.
+
+That follow-up was performed as R1. The direct suspended-process harness did
+not use x64dbg.
+
+### 6. Direct suspended-process trampoline test
+
+The R1 test used a temporary in-memory C# harness and did not create a config
+file or patch the executable on disk. The exact editor arguments were:
+
+```text
+make -useunpublished -full -FORCELOGFLUSH -log
+```
+
+Before calling `ResumeThread`, the harness:
+
+1. called `CreateProcessW(..., CREATE_SUSPENDED, ...)`;
+2. used `NtQueryInformationProcess` to obtain the PEB;
+3. read the x64 PEB `ImageBaseAddress` at `PEB+0x10`;
+4. resolved `module base + RVA 0x10395d2` and
+   `module base + RVA 0x10398e2`;
+5. compared all 16 guard bytes at each address;
+6. allocated remote payload/stub pages with `VirtualAllocEx`;
+7. wrote this one-element logical config array:
+
+```text
+TArray<FString>
+    Data       = remote address of one FString descriptor
+    ArrayNum   = 1
+    ArrayMax   = 1
+
+FString[0]
+    Data       = remote address of "AircraftMod\0" in UTF-16LE
+    ArrayNum   = 12
+    ArrayMax   = 12
+```
+
+8. protected the two five-byte hook locations, wrote rel32 `JMP`
+   instructions, restored each page's original protection, and resumed.
+
+The first remote trampoline:
+
+1. saved the original `[RBP+0x30]` 16-byte `TArray` descriptor;
+2. copied in the injected descriptor;
+3. reproduced the three instructions overwritten/straddled by the five-byte
+   jump;
+4. jumped to the first instruction after the originals at
+   `module base + RVA 0x10395dd`.
+
+The second trampoline:
+
+1. restored the saved 16-byte original descriptor at `[RBP+0x30]`;
+2. reproduced the two original instructions at the end of the mod-copy loop;
+3. jumped to `module base + RVA 0x10398ec`.
+
+`Launch.log` then showed, in order, the normal engine/editor package list and:
+
+```text
+--------------------AircraftMod - Release--------------------
+PackageName = AircraftMod, LastPackagename = WebAdmin
+Success: Compiled 4041 line(s), 404 statement(s).
+Scripts successfully compiled - saving package ...\AircraftMod.u
+Success - 0 error(s), 4 warning(s)
+```
+
+There was no `VNBR` heading or `VNBR.u` save in that run, even though the
+research machine's ordinary `ROEditor.ini` contains both `AircraftMod` and
+`VNBR`. The resulting `AircraftMod.u` was 283,952 bytes, and VNEditor logged a
+normal object-subsystem shutdown. Its executable SHA-256 was still
+`53C7BCAB5765F780443E7503AAFD7E34FA53429FD19B76B066B3397A7CE40D5C`, with no
+alternate streams.
+
+This proves:
+
+- the post-read stack location is correct;
+- the copy loop accepts a wrapper-owned UTF-16 package array;
+- the target can be changed without changing PE bytes or an INI;
+- restoring the array before cleanup avoids crossing Unreal's allocator
+  boundary;
+- the normal UnrealScript compiler and package saver execute unchanged.
+
+It does not yet prove incremental or zero-autoload behavior. The proof used
+`-full`, and `UEditorEngine::Init` had already run under the user's ordinary
+config. The parent harness also reported a `WaitForSingleObject` timeout even
+though `Launch.log` showed a complete exit and no `VNEditor.exe` process
+remained. That is a defect in the temporary wait/probe harness, not evidence
+of a VNEditor hang; production code should use the existing C# wrapper's
+`WaitForExitAsync` path.
 
 ## Inspected binaries
 
@@ -416,7 +507,7 @@ left to Unreal's allocator, so this avoids cross-allocator frees. The editor
 still reads `ModPackagesInPath` and `ModOutputDir` from the normal effective
 config; the hook replaces only the package-name array.
 
-This is the safest **research prototype** for the current binary:
+This is the verified **research prototype** for the current binary:
 
 - only two short-lived memory edits;
 - no `ModPackages` entry is required in user config and no config is written;
@@ -424,9 +515,10 @@ This is the safest **research prototype** for the current binary:
 - the original config array and cleanup behavior are preserved;
 - a source package is still loaded and compiled through Unreal's normal code.
 
-The tradeoff is that `-full` is required unless the stale-check input is
-patched too. `-full` causes the commandlet to bypass the normal
-"No scripts need recompiling" shortcut and process the supplied list.
+The tradeoff is that `-full` is currently required unless the stale-check input
+is patched too. `-full` causes the commandlet to bypass the normal
+"No scripts need recompiling" shortcut and process the supplied list. The
+runtime substitution itself was validated by R1 above.
 
 ### Complete incremental-build variant
 
@@ -508,22 +600,23 @@ Implementation requirements:
 
 ## Suggested next steps
 
-1. **Build a narrowly scoped prototype first.** Extend a copy of the console
-   wrapper with `--mod-package` but keep the feature disabled unless an exact
-   hash and byte signature match. Start with one package and `-full -log`.
-2. **Use a suspended-process trampoline, not GUI debugging.** The wrapper
-   already starts VNEditor with `CREATE_SUSPENDED`, which is the correct point
-   to allocate payload memory, patch the two RVAs, and resume. Test the trampoline
-   on the two known instructions before adding any config-cache calls.
+1. **Promote the verified prototype into a separate wrapper path.** Add
+   `--mod-package` but keep the feature disabled unless an exact hash and byte
+   signature match. Preserve the successful `AircraftMod`/no-`VNBR` test as an
+   integration scenario.
+2. **Reuse the existing lifecycle instead of the temporary wait harness.** The
+   wrapper already starts VNEditor with `CREATE_SUSPENDED`, which is the correct
+   point to allocate payload memory, patch the two RVAs, and resume. Keep its
+   dual-mode pipe, `WaitForExitAsync`, and error reporting.
 3. **Instrument the prototype with explicit phase failures.** Report failures
    for hash mismatch, original-byte mismatch, remote allocation, protection
    changes, first-hook execution, second-hook restoration, pipe connection,
    and commandlet exit. A silent mismatch must never look like a successful
    build.
 4. **Validate with an isolated account.** Remove `ModPackages` from a copied
-   test `ROEditor.ini`, compile with `AircraftMod`, and confirm from
-   `Launch.log` that the target follows the standard package list while another
-   known mod is not compiled.
+   test `ROEditor.ini`, compile with `AircraftMod -full -nomodautoload`, and
+   confirm from `Launch.log` that the target follows the standard package list.
+   This distinguishes commandlet injection from editor-init autoloading.
 5. **Compare before/after state.** Hash VNEditor and `ROEditor.ini` before and
    after every test. Confirm no config write, no alternate stream, no leftover
    child process, and no wrapper-owned memory after exit.
