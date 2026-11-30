@@ -8,6 +8,9 @@ The original `VNEditor.exe` remained unchanged.
 
 This document records the experiments and the limits of their evidence. It is
 not a patch recipe and does not recommend applying either candidate patch.
+Package-selection research, including the process-time `ModPackages` hook
+points, is documented separately in
+[ModPackages injection research](MODPACKAGES_INJECTION_RESEARCH.md).
 
 ## Source executable
 
